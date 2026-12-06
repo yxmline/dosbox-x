@@ -140,7 +140,7 @@ SHELL_Cmd cmd_list[]={
 
 const char *GetCmdName(int i) {
     size_t n = sizeof(cmd_list)/sizeof(cmd_list[0])-1;
-    return i>n?NULL:cmd_list[i].name;
+    return i < 0 || static_cast<size_t>(i) >= n ? NULL : cmd_list[i].name;
 }
 
 extern int enablelfn, lfn_filefind_handle, file_access_tries, lastmsgcp;
@@ -1785,7 +1785,7 @@ static bool doDir(DOS_Shell * shell, char * args, DOS_DTA dta, char * numformat,
 					shell->WriteOut("\n");
 					if (optP) {
 						p_count+=m+1;
-						if (p_count%GetPauseCount()<m+1) {
+						if (p_count%GetPauseCount() < static_cast<Bitu>(m + 1)) {
 							shell->WriteOut(MSG_Get("SHELL_CMD_PAUSE"));
 							uint8_t c;uint16_t n=1;
 							DOS_ReadFile(STDIN,&c,&n);
@@ -3096,7 +3096,6 @@ void DOS_Shell::CMD_TYPE(char * args) {
 	bool lead = false;
 	int COLS = 80;
 	if (!IS_PC98_ARCH && outcon) COLS=real_readw(BIOSMEM_SEG,BIOSMEM_NB_COLS);
-	BIOS_NCOLS;
 	uint8_t page=outcon?real_readb(BIOSMEM_SEG,BIOSMEM_CURRENT_PAGE):0;
 nextfile:
 	word=StripArg(args);
@@ -3577,15 +3576,19 @@ void DOS_Shell::CMD_LOADHIGH(char *args){
 }
 #endif
 
-bool get_param(char *&args, char *&rem, char *&temp, char &wait_char, int &wait_sec)
+bool get_param(char*& args, char*& rem, char*& temp, char& wait_char, int& wait_sec, bool& optC, bool& optT)
 {
-	const char *last = strchr(args, 0);
-	StripSpaces(args);
-	temp = ScanCMDRemain(args);
-	const bool optC = temp && tolower(temp[1]) == 'c';
-	const bool optT = temp && tolower(temp[1]) == 't';
-	if (temp && *temp && !optC && !optT)
-		return false;
+    const char* last = strchr(args, 0);
+    StripSpaces(args);
+    temp = ScanCMDRemain(args);
+    optC = temp && tolower(temp[1]) == 'c';
+    optT = temp && tolower(temp[1]) == 't';
+    if(temp && *temp && !optC && !optT) {
+        char opt = (char)tolower(temp[1]);
+        if(opt != 'n' && opt != 's' && opt != 'b' && opt != 'm')
+            return true; // Invalid option, return true to indicate an error
+        return false;
+    }
 	if (temp) {
 		if (args == temp)
 			args = strchr(temp, 0) + 1;
@@ -3594,46 +3597,89 @@ bool get_param(char *&args, char *&rem, char *&temp, char &wait_char, int &wait_
 			temp++;
 	}
 	if (optC) {
-		rem = temp;
+        rem = temp;
 	} else if (optT) {
-		if (temp && *temp && *(temp + 1) == ',') {
-			wait_char = *temp;
-			wait_sec = atoi(temp + 2);
-		} else
-			wait_sec = 0;
+        if(!temp || !*temp || *(temp + 1) != ',' || !temp[2]) {
+            wait_sec = -1;
+            return false;
+        }
+
+        char* sec = temp + 2;
+        if(!isdigit((unsigned char)*sec)) {
+            wait_sec = -1;
+            return false;
+        }
+
+        wait_sec = *sec++ - '0';
+
+        if(isdigit((unsigned char)*sec))
+            wait_sec = wait_sec * 10 + (*sec++ - '0'); // Genuine MS-DOS accepts only two digits
+
+        wait_char = *temp;
+        args = sec;
 	}
 	if (args > last)
 		args = NULL;
 	if (args) args = trim(args);
-	return true;
+	return false;
 }
 
 #if !defined(OSFREE)
+extern bool INT28_AllowOnce;
 void DOS_Shell::CMD_CHOICE(char * args){
 	HELP("CHOICE");
 	static char defchoice[3] = {MSG_Get("INT21_6523_YESNO_CHARS")[0],MSG_Get("INT21_6523_YESNO_CHARS")[1],0};
 	//char *rem1 = NULL, *rem2 = NULL; /* unused */
 	char *rem = NULL, *temp = NULL, waitchar = 0, *ptr;
-	int waitsec = 0;
+	int waitsec = -1;
 	//bool optC = false, optT = false; /* unused */
 	bool optN = ScanCMDBool(args,"N");
 	bool optS = ScanCMDBool(args,"S"); //Case-sensitive matching
-	// ignore /b and /m switches for compatibility
+    bool optC = false;
+    bool optT = false;
+    // ignore /b and /m switches for compatibility
 	ScanCMDBool(args,"B");
 	ScanCMDBool(args,"M"); // Text
-	ScanCMDBool(args,"T"); //Default Choice after timeout
+	//ScanCMDBool(args,"T"); //Default Choice after timeout
 
 	while (args && *trim(args) == '/') {
-		if (!get_param(args, rem, temp, waitchar, waitsec)) {
-			WriteOut(MSG_Get("SHELL_ILLEGAL_SWITCH"), temp);
-			return;
-		}
+        if(get_param(args, rem, temp, waitchar, waitsec, optC, optT)) {
+            WriteOut(MSG_Get("SHELL_CMD_CHOICE_SYNTAX_ERROR"));
+            dos.return_code = 255;
+            return;
+        }
 	}
-	if (!rem || !*rem) rem = defchoice; /* No choices specified use (national) YN */
-	ptr = rem;
+    if(optT) {
+        if(waitsec < 0) {
+            WriteOut(MSG_Get("SHELL_CMD_CHOICE_TIMEOUT_ERROR"));
+            dos.return_code = 255;
+            return;
+        }
+    }
+
+    if(!rem || !*rem) {
+        if(optC) {
+            WriteOut(MSG_Get("SHELL_CMD_CHOICE_SWITCH_ERROR"));
+            dos.return_code = 255;
+            return;
+        }
+        else rem = defchoice; /* No choices specified use (national) YN */
+    }
+    ptr = rem;
 	uint8_t c;
 	if(!optS) while ((c = (uint8_t)(*ptr))) *ptr++ = (char)toupper(c); /* When in no case-sensitive mode. make everything upcase */
-	if(args && *args ) {
+
+    /* Validate the default choice specified by /T. */
+    if(waitsec >= 0 && waitchar) {
+        char checkchar = optS ? waitchar : (char)toupper((unsigned char)waitchar);
+        if(!strchr(rem, checkchar)) {
+            WriteOut(MSG_Get("SHELL_CMD_CHOICE_DEFAULT_ERROR"));
+            dos.return_code = 255;
+            return;
+        }
+    }
+
+    if(args && *args ) {
 		StripSpaces(args);
 		size_t argslen = strlen(args);
 		if(argslen>1 && args[0] == '"' && args[argslen-1] =='"') {
@@ -3644,7 +3690,7 @@ void DOS_Shell::CMD_CHOICE(char * args){
 	}
 	/* Show question prompt of the form [a,b]? where a b are the choice values */
 	if (!optN) {
-		if(args && *args) WriteOut(" ");
+        //if(args && *args) WriteOut(" "); /* Genuine MS-DOS does not put a space between the question and the choices */
 		WriteOut("[");
 		size_t len = strlen(rem);
 		for(size_t t = 1; t < len; t++) {
@@ -3653,22 +3699,52 @@ void DOS_Shell::CMD_CHOICE(char * args){
 		WriteOut("%c]?",rem[len-1]);
 	}
 
-	// TO-DO: Find out how real DOS handles /T option for making a choice after delay; use AUTOTYPE for now
-	std::vector<std::string> sequence;
-	bool in_char = optS ? (strchr(rem, waitchar) != nullptr) : (strchr(rem, toupper(waitchar)) || strchr(rem, tolower(waitchar)));
-	if (waitchar && *rem && in_char && waitsec > 0) {
-		sequence.emplace_back(std::string(1, optS?waitchar:tolower(waitchar)));
-		MAPPER_AutoType(sequence, waitsec * 1000, 500, true);
-	}
-	uint16_t n=1;
-	do {
-		dotype = true;
+	// TO-DO: Find out how real DOS handles /T option for making a choice after delay
+    bool in_char = waitchar && *rem &&
+        (optS ? (strchr(rem, waitchar) != nullptr) :
+            (strchr(rem, toupper(waitchar)) != nullptr ||
+                strchr(rem, tolower(waitchar)) != nullptr));
+
+    uint32_t start_ticks = GetTicks();
+    uint32_t timeout_ms = (uint32_t)waitsec * 1000u;
+    uint32_t handle = RealHandle(STDIN);
+    bool stdin_con = (handle < DOS_FILES && Files[handle] &&
+        Files[handle]->IsName("CON"));
+    bool timed_choice = stdin_con && in_char && waitsec >= 0;
+
+    static const bool idle_enabled =
+        ((Section_prop*)control->GetSection("dos"))->Get_bool("dos idle api");
+
+    uint16_t n=1;
+	while(true) {
+        if(timed_choice &&
+            (uint32_t)(GetTicks() - start_ticks) >= timeout_ms) {
+            c = (uint8_t)(optS ? waitchar : toupper(waitchar));
+            ptr = strchr(rem, c); // Time out, use choice of /T option
+            break;
+        }
+
+        if(timed_choice && !DOS_GetSTDINStatus()) { // Poll standard input for available input while waiting for the timeout.
+            if(CheckBreak(this)) {
+                dos.return_code = 0;
+                return;
+            }
+
+            if(idle_enabled) {
+                INT28_AllowOnce = true;
+                CALLBACK_RunRealInt(0x28);
+            }
+            SDL_Delay(1);
+            continue;
+        }
+        n = 1;
 		DOS_ReadFile (STDIN,&c,&n);
-		dotype = false;
 		if (n==0) {dos.return_code=255;return;}
 		if (CheckBreak(this) || c==3) {dos.return_code=0;return;}
-	} while (!c || !(ptr = strchr(rem,(optS?c:toupper(c)))));
-	c = optS?c:(uint8_t)toupper(c);
+        if(!optS) c = (uint8_t)toupper(c);
+        ptr = strchr(rem, c);
+        if(ptr) break;
+	}
 	DOS_WriteFile (STDOUT,&c, &n);
 	c = '\r'; DOS_WriteFile (STDOUT,&c, &n);
 	c = '\n'; DOS_WriteFile (STDOUT,&c, &n);
